@@ -11,7 +11,13 @@ html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-sy
 main{max-width:560px;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) 14px max(24px,env(safe-area-inset-bottom))}
 h1{font-size:20px;margin:4px 0 10px;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
 h1 small{font-size:13px;color:var(--mut);font-weight:400}
-#map{display:block;width:100%;aspect-ratio:1;border-radius:18px;background:#1b1b1a}
+.mapw{position:relative;width:100%;aspect-ratio:1;border-radius:18px;overflow:hidden;background:#1b1b1a}
+#map,#v3{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#v3{display:none}
+.seg{display:flex;border:2px solid var(--ink);border-radius:999px;overflow:hidden;margin-bottom:10px}
+.seg button{flex:1;border:0;border-radius:0;min-height:44px}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+#hint3{position:absolute;left:10px;bottom:8px;font-size:12px;color:#fffa;background:#0008;padding:2px 8px;border-radius:6px;display:none}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
 .row div{position:relative;border-radius:12px;overflow:hidden;background:#000;aspect-ratio:3/4}
 video,#dep{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
@@ -31,11 +37,13 @@ input[type=range]{width:100%;height:32px;accent-color:var(--y)}
 .how p{margin:4px 0}
 :focus-visible{outline:3px solid var(--y);outline-offset:3px}
 </style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 </head>
 <body>
 <main>
 <h1>Reality Map β <small id="be">未起動</small></h1>
-<canvas id="map" aria-label="真上から見た周囲の地図"></canvas>
+<div class="seg" role="group" aria-label="表示"><button id="vTop" aria-pressed="true">真上</button><button id="v3d" aria-pressed="false">立体（ボクセル）</button></div>
+<div class="mapw"><canvas id="map" aria-label="真上から見た周囲の地図"></canvas><canvas id="v3" aria-label="周囲を立体のボクセルで表示"></canvas><span id="hint3"></span></div>
 <div class="row">
 <div><video id="vid" playsinline muted autoplay></video><span>カメラ</span></div>
 <div><canvas id="dep"></canvas><span>AIの深度（青=床 黄=物）</span></div>
@@ -52,7 +60,8 @@ input[type=range]{width:100%;height:32px;accent-color:var(--y)}
 <div class="how">
 <p><b>使い方</b></p>
 <p>縦持ちで、画面の下のほうに床が映るくらい少し下向きに構えます。その場から動かずに、ゆっくり体ごと一周回ってください。</p>
-<p>地図の白が床（通れる所）、黒が物や壁、黄色の扇形がいまのカメラの向きです。リングは1mごと。</p>
+<p>真上：白が床（通れる所）、黒が物や壁、黄色の扇形がいまのカメラの向きです。リングは1mごと。</p>
+<p>立体：見えた物を10cmの立方体（ボクセル）で積み上げ、カメラの色で塗ります。「追従」は自分の斜め後ろ上から、「固定」は指で回して好きな角度から見られます。</p>
 <p>距離がずれるときは「スマホの高さ」を合わせてください。床の見え方から距離を割り出しています。</p>
 </div>
 </main>
@@ -68,6 +77,10 @@ const MODEL='onnx-community/depth-anything-v2-small';
 const MW=224;                       // モデル入力の横幅（14の倍数）
 const SIZE=14,CS=0.1,G=Math.round(SIZE/CS),HALF=SIZE/2;
 let lo=new Float32Array(G*G),seen=new Float32Array(G*G).fill(-1);
+// 立体用ボクセル: 横 G×G、高さ方向 VK 段（床の -15cm 〜 2.25m）
+const VK=24,VB=-0.15,N3=G*G*VK;
+const lo3=new Float32Array(N3),cR=new Float32Array(N3),cG=new Float32Array(N3),cB=new Float32Array(N3);
+let view='top',three=null,dirty3=true,lastBuild=0;
 let model=null,running=false,headUp=true,camH=1.35,hfov=52,scale=null,ms=0,t0=performance.now();
 const ori={a:0,b:75,g:0,ok:false};
 const work=document.createElement('canvas'),wctx=work.getContext('2d',{willReadFrequently:true});
@@ -146,7 +159,7 @@ async function loop(){
       ms=ms?ms*.8+(performance.now()-t1)*.2:performance.now()-t1;
       const pd=out.predicted_depth,dims=pd.dims,dh=dims[dims.length-2],dw=dims[dims.length-1];
       let d=pd.data;if(d instanceof Uint16Array){const f=new Float32Array(d.length);for(let i=0;i<d.length;i++)f[i]=half2f(d[i]);d=f}
-      integrate(d,dw,dh,o);
+      integrate(d,dw,dh,o,px,W,H);
     }
     await new Promise(r=>setTimeout(r,0));
   }
@@ -155,7 +168,7 @@ async function loop(){
 // ---------- 深度 → 床/物 → 地図 ----------
 function fit(s){let sx=0,sy=0,sxx=0,sxy=0;for(const[x,z]of s){const y=1/z;sx+=x;sy+=y;sxx+=x*x;sxy+=x*y}
   const n=s.length,den=n*sxx-sx*sx;if(Math.abs(den)<1e-12)return null;const a=(n*sxy-sx*sy)/den;return{a,b:(sy-a*sx)/n}}
-function integrate(d,w,h,o){
+function integrate(d,w,h,o,px,iw,ih){
   const cd=ori.ok?camDir(o):{pitch:15*Math.PI/180,hx:0,hy:1,ok:true};
   if(!cd.ok){say('カメラが真下を向きすぎています。少し前を向けてください。');return}
   const th=cd.pitch,sT=Math.sin(th),cT=Math.cos(th),f=(w/2)/Math.tan(hfov*Math.PI/360),cx=w/2,cy=h/2;
@@ -182,11 +195,67 @@ function integrate(d,w,h,o){
       const E=fw*cd.hx+lt*rx,N=fw*cd.hy+lt*ry,i=Math.floor((E+HALF)/CS),j=Math.floor((HALF-N)/CS);
       if(i<0||j<0||i>=G||j>=G)continue;const c=j*G+i;
       lo[c]=cls<0?Math.max(-4,lo[c]-.35):Math.min(4,lo[c]+.8);seen[c]=t;
+      voxHit(E,N,above,px,((v*ih/h|0)*iw+(u*iw/w|0))*4,(v%8===0&&u%8===0)?[fw,lt,z*D]:null,cd,rx,ry);
       for(const kk of [k,k+1,k+w,k+w+1]){if(kk>=w*h)continue;const p=kk*4,g=P[p];
         if(cls<0){P[p]=g*.5;P[p+1]=g*.6+30;P[p+2]=Math.min(255,g*.6+110)}else{P[p]=Math.min(255,g*.5+130);P[p+1]=Math.min(255,g*.5+115);P[p+2]=g*.3}}}}
   depC.width=w;depC.height=h;depC.getContext('2d').putImageData(img,0,0);
   const ctx=depC.getContext('2d');ctx.strokeStyle='#ffe600';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,h*.72);ctx.lineTo(w,h*.72);ctx.stroke();
   say(`動作中 ・ <b>${(1000/ms).toFixed(1)} 回/秒</b>（1回 ${ms|0} ms）${ori.ok?'':' ・ 向きセンサーなし'}`);
+}
+
+
+// ---------- 立体（ボクセル） ----------
+function vIdx(E,N,above){const i=Math.floor((E+HALF)/CS),j=Math.floor((HALF-N)/CS),k=Math.floor((above-VB)/CS);
+  if(i<0||j<0||k<0||i>=G||j>=G||k>=VK)return -1;return (k*G+j)*G+i}
+function voxHit(E,N,above,px,p,ray,cd,rx,ry){
+  const c=vIdx(E,N,above);if(c<0)return;
+  lo3[c]=Math.min(3,lo3[c]+.7);
+  const r=px[p]/255,g=px[p+1]/255,b=px[p+2]/255;
+  if(cR[c]===0&&cG[c]===0&&cB[c]===0){cR[c]=r;cG[c]=g;cB[c]=b}else{cR[c]+=(r-cR[c])*.3;cG[c]+=(g-cG[c])*.3;cB[c]+=(b-cB[c])*.3}
+  // 何もない空間を削る: カメラから点の手前までのボクセルは「空っぽ」の票
+  if(ray){const L=Math.hypot(E,N,camH-above);
+    for(let s=.25;s<L-.2;s+=.08){const f=s/L,c2=vIdx(E*f,N*f,camH+(above-camH)*f);if(c2>=0&&c2!==c)lo3[c2]=Math.max(-2,lo3[c2]-.25)}}
+  dirty3=true}
+async function initThree(){
+  const THREE=await import('three');const {OrbitControls}=await import('three/addons/controls/OrbitControls.js');
+  const cv=$('v3'),r=new THREE.WebGLRenderer({canvas:cv,antialias:true});r.setPixelRatio(Math.min(devicePixelRatio||1,2));
+  const sc=new THREE.Scene();sc.background=new THREE.Color(0x1b1b1a);sc.fog=new THREE.Fog(0x1b1b1a,7,16);
+  const cam=new THREE.PerspectiveCamera(60,1,.05,60);cam.position.set(0,5,5);
+  sc.add(new THREE.HemisphereLight(0xffffff,0x444444,2.2));const dl=new THREE.DirectionalLight(0xffffff,1.4);dl.position.set(3,6,2);sc.add(dl);
+  const MAXV=60000,box=new THREE.BoxGeometry(CS*.94,CS*.94,CS*.94);
+  const mesh=new THREE.InstancedMesh(box,new THREE.MeshLambertMaterial(),MAXV);mesh.count=0;
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);mesh.setColorAt(0,new THREE.Color());sc.add(mesh);
+  // 床のリング（1mごと）
+  for(let k=1;k<=5;k++){const pts=[];for(let a=0;a<=64;a++){const t=a/64*Math.PI*2;pts.push(new THREE.Vector3(Math.cos(t)*k,0,Math.sin(t)*k))}
+    sc.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0x555552})))}
+  // 自分（黄色の柱）と視野
+  const me=new THREE.Mesh(new THREE.CylinderGeometry(.12,.12,1,20),new THREE.MeshLambertMaterial({color:0xffe600}));sc.add(me);
+  const fovM=new THREE.Mesh(new THREE.BufferGeometry(),new THREE.MeshBasicMaterial({color:0xffe600,transparent:true,opacity:.22,side:THREE.DoubleSide,depthWrite:false}));sc.add(fovM);
+  const ctl=new OrbitControls(cam,cv);ctl.target.set(0,.6,0);ctl.enableDamping=true;ctl.maxPolarAngle=Math.PI*.49;ctl.enabled=false;
+  const m4=new THREE.Matrix4(),col=new THREE.Color(),look=new THREE.Vector3();
+  function build(){let n=0;
+    for(let k=0;k<VK&&n<MAXV;k++)for(let j=0;j<G&&n<MAXV;j++)for(let i=0;i<G;i++){const c=(k*G+j)*G+i;if(lo3[c]<=.9)continue;
+      m4.makeTranslation((i+.5)*CS-HALF,VB+(k+.5)*CS,(j+.5)*CS-HALF);mesh.setMatrixAt(n,m4);
+      col.setRGB(cR[c],cG[c],cB[c],THREE.SRGBColorSpace);mesh.setColorAt(n,col);if(++n>=MAXV)break}
+    mesh.count=n;mesh.instanceMatrix.needsUpdate=true;if(mesh.instanceColor)mesh.instanceColor.needsUpdate=true;return n}
+  let nV=0;
+  function render(){
+    const cw=cv.clientWidth;if(!cw)return;
+    if(cv.width!==Math.round(cw*r.getPixelRatio())){r.setSize(cw,cw,false);cam.aspect=1;cam.updateProjectionMatrix()}
+    if(dirty3&&performance.now()-lastBuild>300){nV=build();dirty3=false;lastBuild=performance.now()}
+    const cd=ori.ok?camDir(ori):{hx:0,hy:1};const hx=cd.hx,hz=-cd.hy;   // three.js: x=東, y=上, z=南
+    me.scale.y=camH;me.position.set(0,camH/2,0);
+    const fv=hfov*Math.PI/360,a0=Math.atan2(hz,hx),fp=[0,.02,0];
+    for(let q=0;q<=16;q++){const a=a0-fv+2*fv*q/16;fp.push(Math.cos(a)*5,.02,Math.sin(a)*5)}
+    const idx=[];for(let q=1;q<=16;q++)idx.push(0,q,q+1);
+    fovM.geometry.dispose();fovM.geometry=new THREE.BufferGeometry();fovM.geometry.setAttribute('position',new THREE.Float32BufferAttribute(fp,3));fovM.geometry.setIndex(idx);
+    if(headUp){ctl.enabled=false;
+      const want=new THREE.Vector3(-hx*3.2,camH+2.4,-hz*3.2);cam.position.lerp(want,.12);
+      look.lerp(new THREE.Vector3(hx*2,.4,hz*2),.12);cam.lookAt(look)}
+    else{if(!ctl.enabled){ctl.enabled=true;ctl.target.set(0,.6,0)}ctl.update()}
+    $('hint3').textContent=nV+' 個のボクセル'+(headUp?'':' ・ 指で回せます');
+    r.render(sc,cam)}
+  return {render};
 }
 
 // ---------- 描画 ----------
@@ -197,6 +266,7 @@ function paintGrid(){const t=now(),P=gimg.data;
     P[p]=r;P[p+1]=g;P[p+2]=b;P[p+3]=255}
   gctx.putImageData(gimg,0,0)}
 function draw(){
+  if(view==='3d'){if(three)three.render();requestAnimationFrame(draw);return}
   const cw=mapC.clientWidth,dpr=devicePixelRatio||1;
   if(mapC.width!==Math.round(cw*dpr)){mapC.width=mapC.height=Math.round(cw*dpr)}
   const ctx=mapC.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#1b1b1a';ctx.fillRect(0,0,cw,cw);
@@ -217,7 +287,12 @@ requestAnimationFrame(draw);
 
 // ---------- 操作 ----------
 $('hd').onclick=e=>{headUp=!headUp;e.target.textContent=headUp?'追従':'固定';e.target.setAttribute('aria-pressed',headUp)};
-$('rs').onclick=()=>{lo.fill(0);seen.fill(-1);scale=null};
+$('rs').onclick=()=>{lo.fill(0);seen.fill(-1);lo3.fill(0);cR.fill(0);cG.fill(0);cB.fill(0);dirty3=true;scale=null};
+async function setView(v){view=v;$('vTop').setAttribute('aria-pressed',v==='top');$('v3d').setAttribute('aria-pressed',v==='3d');
+  mapC.style.display=v==='top'?'block':'none';$('v3').style.display=v==='3d'?'block':'none';$('hint3').style.display=v==='3d'?'block':'none';
+  if(v==='3d'&&!three){$('hint3').textContent='3D表示を準備中…';try{three=await initThree()}catch(e){$('hint3').textContent='3D表示を使えませんでした: '+e.message}}
+  dirty3=true}
+$('vTop').onclick=()=>setView('top');$('v3d').onclick=()=>setView('3d');
 $('h').oninput=e=>{camH=+e.target.value;$('ho').textContent=camH.toFixed(2)+' m'};
 $('fov').oninput=e=>{hfov=+e.target.value;$('fo').textContent=hfov+'°'};
 </script>
