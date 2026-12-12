@@ -29,7 +29,7 @@ video,#dep{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 button{font:inherit;font-size:16px;min-height:48px;padding:0 18px;border-radius:999px;border:2px solid var(--ink);background:transparent;color:var(--ink)}
 #go{width:100%;margin-top:12px;background:var(--y);color:#111;border-color:var(--y);font-weight:700;font-size:18px}
 .ctl{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
-.ctl button{flex:1}
+.ctl button{flex:1 1 100%;font-size:15px;padding:6px 14px}
 label{display:block;margin-top:12px;font-size:14px;color:var(--mut)}
 label output{color:var(--ink);font-weight:600;margin-left:6px}
 input[type=range]{width:100%;height:32px;accent-color:var(--y)}
@@ -52,7 +52,7 @@ input[type=range]{width:100%;height:32px;accent-color:var(--y)}
 <div class="bar" id="bar"><i></i></div>
 <button id="go">スタート</button>
 <div class="ctl">
-<button id="hd" aria-pressed="true">追従</button>
+<button id="hd" aria-pressed="true">向いている方が上</button>
 <button id="rs">リセット</button>
 </div>
 <label>スマホの高さ（床から）<output id="ho">1.35 m</output><input type="range" id="h" min="0.8" max="1.8" step="0.05" value="1.35"></label>
@@ -61,7 +61,7 @@ input[type=range]{width:100%;height:32px;accent-color:var(--y)}
 <p><b>使い方</b></p>
 <p>縦持ちで、画面の下のほうに床が映るくらい少し下向きに構えます。その場から動かずに、ゆっくり体ごと一周回ってください。</p>
 <p>真上：白が床（通れる所）、黒が物や壁、黄色の扇形がいまのカメラの向きです。リングは1mごと。</p>
-<p>立体：見えた物を10cmの立方体（ボクセル）で積み上げ、カメラの色で塗ります。「追従」は自分の斜め後ろ上から、「固定」は指で回して好きな角度から見られます。</p>
+<p>立体：見えた物を10cmの立方体（ボクセル）で積み上げ、カメラの色で塗ります。下のボタンで、自分の斜め後ろ上から見る視点と、指で回して好きな角度から見る視点を切り替えられます。</p>
 <p>距離がずれるときは「スマホの高さ」を合わせてください。床の見え方から距離を割り出しています。</p>
 </div>
 </main>
@@ -286,12 +286,13 @@ function draw(){
 requestAnimationFrame(draw);
 
 // ---------- 操作 ----------
-$('hd').onclick=e=>{headUp=!headUp;e.target.textContent=headUp?'追従':'固定';e.target.setAttribute('aria-pressed',headUp)};
+function hdLabel(){const b=$('hd');b.textContent=view==='3d'?(headUp?'視点：後ろから（タップで自由に回す）':'視点：自由に回す（タップで後ろから）'):(headUp?'向いている方が上（タップで回さない）':'地図を回さない（タップで向いている方を上に）');b.setAttribute('aria-pressed',headUp)}
+$('hd').onclick=()=>{headUp=!headUp;hdLabel()};hdLabel();
 $('rs').onclick=()=>{lo.fill(0);seen.fill(-1);lo3.fill(0);cR.fill(0);cG.fill(0);cB.fill(0);dirty3=true;scale=null};
 async function setView(v){view=v;$('vTop').setAttribute('aria-pressed',v==='top');$('v3d').setAttribute('aria-pressed',v==='3d');
   mapC.style.display=v==='top'?'block':'none';$('v3').style.display=v==='3d'?'block':'none';$('hint3').style.display=v==='3d'?'block':'none';
   if(v==='3d'&&!three){$('hint3').textContent='3D表示を準備中…';try{three=await initThree()}catch(e){$('hint3').textContent='3D表示を使えませんでした: '+e.message}}
-  dirty3=true}
+  dirty3=true;hdLabel()}
 $('vTop').onclick=()=>setView('top');$('v3d').onclick=()=>setView('3d');
 $('h').oninput=e=>{camH=+e.target.value;$('ho').textContent=camH.toFixed(2)+' m'};
 $('fov').oninput=e=>{hfov=+e.target.value;$('fo').textContent=hfov+'°'};
